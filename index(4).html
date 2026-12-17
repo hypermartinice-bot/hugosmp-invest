@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HugoSMP Invest</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b0e11;color:#eaecef;font:15px system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #222831}
+header b{color:#f0b90b;font-size:18px}
+main{display:grid;grid-template-columns:300px 1fr;gap:12px;padding:12px}
+.card{background:#161a1e;border:1px solid #222831;border-radius:12px;padding:12px;margin-bottom:12px}
+button,input{background:#1e2329;color:#eaecef;border:1px solid #2b3139;border-radius:8px;padding:9px;font:inherit;min-width:0}
+button{cursor:pointer}
+button.main,button.on{background:#f0b90b;color:#111;border-color:#f0b90b}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.item{display:flex;justify-content:space-between;align-items:center;padding:10px;border-radius:8px;cursor:pointer}
+.item.on{background:#1e2329}
+.muted{color:#848e9c;font-size:13px}
+.up{color:#0ecb81}.down{color:#f6465d}
+#chart{height:380px;margin-top:10px}
+dialog{background:#161a1e;color:#eaecef;border:1px solid #2b3139;border-radius:12px;width:min(340px,92vw)}
+dialog input,dialog button{width:100%;margin-top:8px}
+dialog::backdrop{background:#000a}
+[hidden]{display:none!important}
+@media(max-width:750px){main{grid-template-columns:1fr}#chart{height:300px}}
+</style>
+</head>
+<body>
+<header><b>HugoSMP Invest</b><button id="auth">Login</button></header>
+<main>
+  <aside class="card">
+    <div class="row" style="justify-content:space-between"><b>Items</b><button id="add" class="main owner" hidden>+</button></div>
+    <div id="list"></div>
+  </aside>
+  <section>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><b id="title">Kein Item gewählt</b><button id="del" class="owner" hidden>Item entfernen</button></div>
+      <div class="row" style="margin-top:10px">
+        <button data-src="ah" class="src on">Kaufen (/ah)</button>
+        <button data-src="order" class="src">Verkaufen (/order)</button>
+        <button data-tf="3600" class="tf on">1h</button>
+        <button data-tf="14400" class="tf">4h</button>
+        <button data-tf="86400" class="tf">1T</button>
+      </div>
+      <div id="chart"></div>
+      <div id="info" class="muted"></div>
+    </div>
+    <div class="card owner" hidden>
+      <b>Mein Portfolio</b>
+      <div id="pf"></div>
+      <form id="pfForm" class="row" style="margin-top:10px">
+        <input id="amount" type="number" min="1" placeholder="Menge" required>
+        <input id="buy" type="number" min="0" step="any" placeholder="Kaufpreis pro Stück" required>
+        <button class="main">Kauf eintragen</button>
+      </form>
+    </div>
+  </section>
+</main>
+<dialog id="login"><form id="loginForm">
+  <b>Login</b>
+  <input id="mail" type="email" placeholder="E-Mail" required>
+  <input id="pw" type="password" placeholder="Passwort" required>
+  <button class="main">Einloggen</button>
+  <button type="button" data-close>Abbrechen</button>
+</form></dialog>
+<dialog id="addBox"><form id="addForm">
+  <b>Item hinzufügen</b>
+  <input id="newItem" list="items" placeholder="z. B. totem_of_undying" required>
+  <datalist id="items"></datalist>
+  <button class="main">Hinzufügen</button>
+  <button type="button" data-close>Abbrechen</button>
+</form></dialog>
+<script>
+const db = supabase.createClient("https://whivtgipecorycbnqncq.supabase.co","sb_publishable_rLlQrTznKbhff74aPUEz-A_UQ4aoyy4");
+const $ = s => document.querySelector(s);
+const COMMON = "totem_of_undying elytra diamond diamond_block netherite_ingot netherite_scrap ancient_debris emerald gold_ingot iron_ingot golden_apple enchanted_golden_apple ender_pearl end_crystal obsidian shulker_shell shulker_box nether_star beacon trident mace heavy_core breeze_rod wind_charge experience_bottle firework_rocket gunpowder bone blaze_rod spawner dragon_head dragon_egg netherrack glass observer".split(" ");
+$("#items").innerHTML = COMMON.map(i => `<option value="${i}">`).join("");
+let items=[], rows=[], pf=[], last={}, sel=null, src="ah", tf=3600, owner=false, req=0;
+const fmt = n => "$" + Number(n).toLocaleString("de-DE",{maximumFractionDigits:2});
+const nice = id => id.replace("minecraft:","").replace(/_/g," ").replace(/\b\w/g,c=>c.toUpperCase());
+const esc = s => String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+function check(r){ if(r.error){ alert("Fehler: "+r.error.message); throw r.error } return r.data }
+
+const chart = LightweightCharts.createChart($("#chart"),{autoSize:true,
+  layout:{background:{color:"#161a1e"},textColor:"#848e9c"},
+  grid:{vertLines:{color:"#1e2329"},horzLines:{color:"#1e2329"}},
+  timeScale:{timeVisible:true,secondsVisible:false},
+  localization:{priceFormatter:fmt}});
+const candles = chart.addCandlestickSeries({upColor:"#0ecb81",downColor:"#f6465d",
+  borderVisible:false,wickUpColor:"#0ecb81",wickDownColor:"#f6465d"});
+
+async function load(){
+  const {data:{session}} = await db.auth.getSession();
+  owner = !!session && check(await db.from("owner").select("id")).length > 0;
+  document.querySelectorAll(".owner").forEach(e => e.hidden = !owner);
+  $("#auth").textContent = session ? "Logout" : "Login";
+  items = check(await db.from("watchlist").select("item_id").order("created_at")).map(r => r.item_id);
+  if(!items.includes(sel)) sel = items[0] || null;
+  pf = owner ? check(await db.from("portfolio").select("*").order("created_at")) : [];
+  last = {};
+  await Promise.all(items.map(async id => {
+    const d = check(await db.from("prices").select("price").eq("item_id",id).eq("source","ah")
+      .order("created_at",{ascending:false}).limit(1));
+    if(d[0]) last[id] = +d[0].price;
+  }));
+  renderList(); renderPf(); await loadPrices();
+}
+
+function renderList(){
+  $("#list").innerHTML = items.length ? items.map(id =>
+    `<div class="item ${id==sel?"on":""}" data-id="${esc(id)}"><span>${esc(nice(id))}</span><span class="muted">${last[id]?fmt(last[id]):"–"}</span></div>`
+  ).join("") : '<p class="muted">Noch keine Items.</p>';
+  $("#title").textContent = sel ? nice(sel) : "Kein Item gewählt";
+}
+
+function renderPf(){
+  const mine = pf.filter(p => p.item_id == sel);
+  $("#pf").innerHTML = mine.length ? mine.map(p => {
+    let res = '<span class="muted">noch kein Preis</span>';
+    if(last[sel]){ const g = (last[sel]-p.buy_price)*p.amount;
+      res = `<span class="${g<0?"down":"up"}">${g<0?"−":"+"}${fmt(Math.abs(g))}</span>`; }
+    return `<div class="item"><span>${p.amount}× zu ${fmt(p.buy_price)}</span><span>${res} <button data-pf="${p.id}">✕</button></span></div>`;
+  }).join("") : '<p class="muted">Noch keine Käufe für dieses Item.</p>';
+}
+
+async function loadPrices(){
+  const mine = ++req;
+  rows = [];
+  if(sel){
+    const d = check(await db.from("prices").select("price,created_at").eq("item_id",sel).eq("source",src)
+      .order("created_at",{ascending:false}).limit(1000));
+    if(mine != req) return;
+    rows = d.reverse();
+  }
+  draw();
+}
+
+function draw(){
+  const out = [];
+  for(const r of rows){
+    const t = Math.floor(Date.parse(r.created_at)/1000/tf)*tf, p = +r.price, c = out.at(-1);
+    if(c && c.time == t){ c.high=Math.max(c.high,p); c.low=Math.min(c.low,p); c.close=p }
+    else { const o = c ? c.close : p; out.push({time:t,open:o,high:Math.max(o,p),low:Math.min(o,p),close:p}) }
+  }
+  candles.setData(out);
+  chart.timeScale().fitContent();
+  $("#info").textContent = rows.length
+    ? "Zuletzt aktualisiert: " + new Date(rows.at(-1).created_at).toLocaleString("de-DE")
+    : "Noch keine Preise. Die kommen, sobald die TomMod läuft.";
+}
+
+document.addEventListener("click", async e => {
+  const t = e.target;
+  if(t.matches("[data-close]")) t.closest("dialog").close();
+  const it = t.closest("[data-id]");
+  if(it){ sel = it.dataset.id; renderList(); renderPf(); loadPrices() }
+  for(const k of ["src","tf"]) if(t.matches("."+k)){
+    document.querySelectorAll("."+k).forEach(b => b.classList.toggle("on", b==t));
+    if(k=="src"){ src = t.dataset.src; loadPrices() } else { tf = +t.dataset.tf; draw() }
+  }
+  if(t.dataset.pf && confirm("Kauf löschen?")){
+    check(await db.from("portfolio").delete().eq("id",t.dataset.pf)); load();
+  }
+});
+$("#auth").onclick = async () => {
+  if($("#auth").textContent == "Logout"){ await db.auth.signOut(); load() } else $("#login").showModal();
+};
+$("#loginForm").onsubmit = async e => {
+  e.preventDefault();
+  check(await db.auth.signInWithPassword({email:$("#mail").value,password:$("#pw").value}));
+  $("#pw").value = ""; $("#login").close(); load();
+};
+$("#add").onclick = () => $("#addBox").showModal();
+$("#addForm").onsubmit = async e => {
+  e.preventDefault();
+  const v = $("#newItem").value.trim().toLowerCase().replace(/^minecraft:/,"").replace(/ /g,"_");
+  if(!/^[a-z0-9_]+$/.test(v)) return alert("Bitte die englische Item-ID, z. B. totem_of_undying");
+  const id = "minecraft:" + v;
+  if(!items.includes(id)) check(await db.from("watchlist").insert({item_id:id}));
+  sel = id; $("#newItem").value = ""; $("#addBox").close();
+  await load(); sel = id; renderList(); renderPf(); loadPrices();
+};
+$("#del").onclick = async () => {
+  if(!sel || !confirm(nice(sel)+" nicht mehr tracken?")) return;
+  check(await db.from("watchlist").delete().eq("item_id",sel)); load();
+};
+$("#pfForm").onsubmit = async e => {
+  e.preventDefault();
+  if(!sel) return alert("Erst ein Item auswählen");
+  check(await db.from("portfolio").insert({item_id:sel,amount:+$("#amount").value,buy_price:+$("#buy").value}));
+  e.target.reset(); load();
+};
+load();
+setInterval(() => { if(!document.hidden && !document.querySelector("dialog[open]")) load() }, 120000);
+</script>
+</body>
+</html>
